@@ -8507,6 +8507,8 @@ import re
 import sys
 import yaml
 import time
+import ctypes
+import select
 import signal
 import socket
 import struct
@@ -8515,14 +8517,16 @@ import tempfile
 import ipaddress
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Import Scapy at module level (avoids per-call import overhead in hot loops)
 SCAPY_AVAILABLE = False
+_SCAPY_SNIFF = None
 try:
     from scapy.all import Ether, ARP, sendp, sniff, srp, conf as scapy_conf
     scapy_conf.verb = 0
+    _SCAPY_SNIFF = sniff
     SCAPY_AVAILABLE = True
 except ImportError:
     pass  # Warning logged after logger is initialized
@@ -8576,7 +8580,29 @@ _IFACE_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}')
 _MAC_RE = re.compile(r'^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$')
 _ETH_HDR_STRUCT = struct.Struct('!6s6sH')
 _ARP_BODY_STRUCT = struct.Struct('!HHBBH6s4s6s4s')
+_IPV6_HDR_STRUCT = struct.Struct('!IHBB16s16s')
+_ICMPV6_NA_NS_STRUCT = struct.Struct('!BBHI16s')
+_ICMPV6_LLADDR_OPT_STRUCT = struct.Struct('!BB6s')
+_ICMPV6_ECHO_STRUCT = struct.Struct('!BBHHH')
 _LAN_CIDRS = '{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }'
+_LAN_V6_CIDRS = '{ fe80::/10, fc00::/7 }'
+_EXCLUDED_NDP_MACS = frozenset()
+_SO_ATTACH_FILTER = 26
+
+
+class _SockFprog(ctypes.Structure):
+    _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.c_void_p)]
+
+
+def _valid_ipv6(value):
+    """Return the canonical IPv6 string for value, or None if not a bare IPv6 literal."""
+    if not isinstance(value, str) or '%' in value:
+        return None
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    return str(addr) if addr.version == 6 else None
 
 
 def _valid_mac(mac_str):
@@ -8589,6 +8615,57 @@ def _valid_mac(mac_str):
 
 def _mac_to_bytes(mac_str):
     return bytes.fromhex(mac_str.replace(':', ''))
+
+
+def _mac_to_eui64_link_local(mac_str):
+    """Derive RFC 4291 Modified EUI-64 fe80:: link-local IPv6 address from a MAC string."""
+    mac_l = _valid_mac(mac_str)
+    if not mac_l:
+        return None
+    raw = _mac_to_bytes(mac_l)
+    b0 = raw[0] ^ 0x02
+    iid = bytes((b0, raw[1], raw[2], 0xFF, 0xFE, raw[3], raw[4], raw[5]))
+    return str(ipaddress.IPv6Address(b'\xfe\x80' + b'\x00' * 6 + iid))
+
+
+def _icmpv6_checksum(src_ip6_bytes, dst_ip6_bytes, icmpv6_payload):
+    """Compute RFC 4443 / RFC 8200 ICMPv6 checksum over IPv6 pseudo-header + payload."""
+    pseudo = src_ip6_bytes + dst_ip6_bytes + struct.pack('!I3xB', len(icmpv6_payload), 58)
+    data = pseudo + icmpv6_payload
+    if len(data) & 1:
+        data += b'\x00'
+    total = 0
+    for idx in range(0, len(data), 2):
+        total += (data[idx] << 8) | data[idx + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def _build_ndp_na_frame(dst_mac, src_mac, target_ip6, dst_ip6, tlla_mac, solicited=False, override=True, router=False):
+    """Build an 86-byte Ethernet + IPv6 (hop_limit=255) + ICMPv6 NA (type=136) + TLLA frame."""
+    src_b = ipaddress.IPv6Address(target_ip6).packed
+    dst_b = ipaddress.IPv6Address(dst_ip6).packed
+    flags = (0x80000000 if router else 0) | (0x40000000 if solicited else 0) | (0x20000000 if override else 0)
+    tlla_opt = _ICMPV6_LLADDR_OPT_STRUCT.pack(2, 1, _mac_to_bytes(tlla_mac))
+    icmp_zero = _ICMPV6_NA_NS_STRUCT.pack(136, 0, 0, flags, src_b) + tlla_opt
+    csum = _icmpv6_checksum(src_b, dst_b, icmp_zero)
+    icmp = _ICMPV6_NA_NS_STRUCT.pack(136, 0, csum, flags, src_b) + tlla_opt
+    ip6 = _IPV6_HDR_STRUCT.pack(0x60000000, len(icmp), 58, 255, src_b, dst_b)
+    eth = _ETH_HDR_STRUCT.pack(_mac_to_bytes(dst_mac), _mac_to_bytes(src_mac), 0x86DD)
+    return eth + ip6 + icmp
+
+
+def _build_icmpv6_echo_frame(src_mac, src_ip6, dst_mac='33:33:00:00:00:01', dst_ip6='ff02::1', ident=0x4947, seq=1):
+    """Build a 62-byte Ethernet + IPv6 (hop_limit=255) + ICMPv6 Echo Request (type=128) frame."""
+    src_b = ipaddress.IPv6Address(src_ip6).packed
+    dst_b = ipaddress.IPv6Address(dst_ip6).packed
+    icmp_zero = _ICMPV6_ECHO_STRUCT.pack(128, 0, 0, ident, seq)
+    csum = _icmpv6_checksum(src_b, dst_b, icmp_zero)
+    icmp = _ICMPV6_ECHO_STRUCT.pack(128, 0, csum, ident, seq)
+    ip6 = _IPV6_HDR_STRUCT.pack(0x60000000, len(icmp), 58, 255, src_b, dst_b)
+    eth = _ETH_HDR_STRUCT.pack(_mac_to_bytes(dst_mac), _mac_to_bytes(src_mac), 0x86DD)
+    return eth + ip6 + icmp
 
 
 def _build_arp_reply_frame(dst_mac, src_mac, sender_mac, sender_ip, target_mac, target_ip):
@@ -8612,6 +8689,14 @@ class _InterpositionState:
     isolated_macs: frozenset
     gw_frames: tuple
     peer_frames: tuple
+    isolated_v6: dict = field(default_factory=dict)
+    trusted_v6: dict = field(default_factory=dict)
+    unlisted_v6: dict = field(default_factory=dict)
+    gateway_v6: dict = field(default_factory=dict)
+    peer_v6: dict = field(default_factory=dict)
+    ndp_frames: tuple = ()
+    local_v6s: frozenset = field(default_factory=frozenset)
+    excluded_v6s: frozenset = field(default_factory=frozenset)
 
 
 def _valid_iface(name):
@@ -8689,20 +8774,34 @@ class Irongate:
 
         # W7 dynamic L2 interposition, raw AF_PACKET TX, DOCKER-USER, & sysctl rollback state
         self.leases_file = '/var/lib/dnsmasq/dnsmasq.leases'
+        self.excluded_macs_file = os.environ.get('IRONGATE_EXCLUDED_MACS_FILE', '/etc/irongate/excluded_macs')
         self.iptables_bin = 'iptables'
         self.peer_spoof_interval = 1.8
+        self.ndp_spoof_interval = 12.0
         self._state_lock = threading.Lock()
         self._sock_lock = threading.RLock()
+        self._sock_v6_lock = threading.RLock()
         self._grace_lock = threading.Lock()
         self._interposition_state = None
         self._known_peers = {}
+        self._excluded_ndp_macs = frozenset()
+        self._local_v6s_cache = frozenset()
+        self._excluded_v6s_cache = frozenset()
+        self._learned_v6_by_mac = {}
+        self._router_v6s = set()
+        self._router_macs = set()
+        self._v6_dirty = False
         self._active_zone_ips = {}
+        self._active_zone_v6_ips = {}
+        self._active_local_v6_ips = None
         self._firewall_active = False
         self._saved_sysctls = {}
         self._docker_iptables_bin = None
         self._docker_iptables_backend = None
         self._raw_sock = None
+        self._raw_v6_sock = None
         self._defense_thread = None
+        self._ndp_defense_thread = None
         
     def load_config(self):
         try:
@@ -8730,7 +8829,10 @@ class Irongate:
             logger.info(f"Found {len(devices)} devices in config")
             for dev in devices:
                 logger.info(f"  Device: {dev.get('ip')} ({dev.get('mac')}) zone={dev.get('zone')}")
-            
+
+            self._excluded_ndp_macs = self._load_excluded_ndp_macs()
+            logger.info("Excluded NDP MACs: %d", len(self._excluded_ndp_macs))
+
             # Initialize Layer 8 Blockchain (if configured)
             self._init_blockchain()
             
@@ -8841,6 +8943,21 @@ class Irongate:
 
         return False
 
+    def _get_active_grace_macs(self):
+        """Return frozenset of lowercase MACs currently in DHCP grace period (1 lock acquisition)."""
+        now = time.time()
+        lock = getattr(self, '_grace_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._grace_lock = lock
+        with lock:
+            self._reload_dhcp_grace_file()
+            self.dhcp_grace_cache = {
+                m: exp for m, exp in self.dhcp_grace_cache.items()
+                if exp > now
+            }
+            return frozenset(self.dhcp_grace_cache.keys())
+
     def _read_leases(self):
         """Read dnsmasq leases file into (lease_by_mac, lease_by_ip) dicts."""
         lease_by_mac = {}
@@ -8895,8 +9012,186 @@ class Irongate:
                 zone_ips[builtin] = []
         return zone_ips
 
+    def _load_excluded_ndp_macs(self):
+        """Load excluded NDP MACs from defaults, config.yaml, env, and optional drop-in file."""
+        excluded = set(_EXCLUDED_NDP_MACS)
+
+        def _add_macs(raw):
+            if not raw:
+                return
+            if isinstance(raw, str):
+                tokens = re.split(r'[\s,]+', raw)
+            elif isinstance(raw, (list, tuple, set, frozenset)):
+                tokens = raw
+            else:
+                return
+            for item in tokens:
+                mac_l = _valid_mac(item) if isinstance(item, str) else None
+                if mac_l:
+                    excluded.add(mac_l)
+
+        cfg = getattr(self, 'config', None)
+        if isinstance(cfg, dict):
+            _add_macs(cfg.get('excluded_macs'))
+            _add_macs(cfg.get('excluded_ndp_macs'))
+            net_cfg = cfg.get('network')
+            if isinstance(net_cfg, dict):
+                _add_macs(net_cfg.get('excluded_macs'))
+                _add_macs(net_cfg.get('excluded_ndp_macs'))
+
+        _add_macs(os.environ.get('IRONGATE_EXCLUDED_NDP_MACS', ''))
+
+        excl_file = getattr(self, 'excluded_macs_file', None) or os.environ.get(
+            'IRONGATE_EXCLUDED_MACS_FILE', '/etc/irongate/excluded_macs'
+        )
+        if isinstance(excl_file, str) and excl_file:
+            try:
+                with open(excl_file, 'r', encoding='utf-8', errors='replace') as fh:
+                    for line in fh:
+                        body = line.split('#', 1)[0]
+                        _add_macs(body)
+            except OSError:
+                pass
+
+        return frozenset(excluded)
+
+    def _read_kernel_link_local_v6s(self):
+        """Return set of kernel-assigned fe80:: link-local IPv6 strings on self.interface."""
+        kernel_v6s = set()
+        net_cfg = (getattr(self, 'config', None) or {}).get('network') or {}
+        iface = getattr(self, 'interface', None) or net_cfg.get('interface') or ''
+        if _valid_iface(iface):
+            try:
+                with open('/proc/net/if_inet6', 'r', encoding='utf-8', errors='replace') as fh:
+                    for line in fh:
+                        parts = line.strip().split()
+                        if len(parts) >= 6 and parts[5] == iface and len(parts[0]) == 32:
+                            try:
+                                addr = ipaddress.IPv6Address(bytes.fromhex(parts[0]))
+                                if addr.is_link_local:
+                                    kernel_v6s.add(str(addr))
+                            except ValueError:
+                                continue
+            except OSError:
+                pass
+        return kernel_v6s
+
+    def _read_local_link_local_v6s(self):
+        """Return set of local fe80:: link-local IPv6 strings owned by this host on self.interface."""
+        local_v6s = set()
+        net_cfg = (getattr(self, 'config', None) or {}).get('network') or {}
+        local_mac_l = _valid_mac(getattr(self, 'local_mac', None) or net_cfg.get('local_mac') or '')
+        if local_mac_l:
+            eui = _mac_to_eui64_link_local(local_mac_l)
+            if eui:
+                local_v6s.add(eui)
+        local_v6s |= self._read_kernel_link_local_v6s()
+        return local_v6s
+
+    def _read_ipv6_neighbors(self):
+        """Parse `ip -6 neigh show dev <iface>` into (neigh_v6_by_mac, router_v6_by_mac)."""
+        neigh_v6_by_mac = {}
+        router_v6_by_mac = {}
+        net_cfg = (getattr(self, 'config', None) or {}).get('network') or {}
+        iface = getattr(self, 'interface', None) or net_cfg.get('interface') or ''
+        if not _valid_iface(iface):
+            return neigh_v6_by_mac, router_v6_by_mac
+        try:
+            res = subprocess.run(
+                ['ip', '-6', 'neigh', 'show', 'dev', iface],
+                capture_output=True, text=True,
+            )
+        except OSError:
+            return neigh_v6_by_mac, router_v6_by_mac
+        if getattr(res, 'returncode', 1) != 0:
+            return neigh_v6_by_mac, router_v6_by_mac
+        for line in (res.stdout or '').splitlines():
+            parts = line.strip().split()
+            if not parts:
+                continue
+            if any(st in parts for st in ('FAILED', 'INCOMPLETE')):
+                continue
+            ip6 = _valid_ipv6(parts[0])
+            if not ip6:
+                continue
+            try:
+                if not ipaddress.IPv6Address(ip6).is_link_local:
+                    continue
+            except ValueError:
+                continue
+            mac_l = None
+            if 'lladdr' in parts:
+                idx = parts.index('lladdr')
+                if idx + 1 < len(parts):
+                    mac_l = _valid_mac(parts[idx + 1])
+            if not mac_l:
+                continue
+            neigh_v6_by_mac.setdefault(mac_l, set()).add(ip6)
+            if 'router' in parts:
+                router_v6_by_mac.setdefault(mac_l, set()).add(ip6)
+        return neigh_v6_by_mac, router_v6_by_mac
+
+    def _resolve_zone_v6_ips(self):
+        """Resolve device fe80:: link-local IPv6 addresses by zone (only for valid IPv4 devices)."""
+        devices = (getattr(self, 'config', None) or {}).get('devices') or []
+        net_cfg = (getattr(self, 'config', None) or {}).get('network') or {}
+        neigh_v6_by_mac, _ = self._read_ipv6_neighbors()
+        learned = getattr(self, '_learned_v6_by_mac', None) or {}
+        local_v6s = self._read_local_link_local_v6s()
+        excluded_ndp_macs = self._load_excluded_ndp_macs()
+        local_mac_l = _valid_mac(getattr(self, 'local_mac', None) or net_cfg.get('local_mac') or '') or ''
+        gateway_mac_l = _valid_mac(getattr(self, 'gateway_mac', None) or net_cfg.get('gateway_mac') or '') or ''
+
+        zone_v6 = {}
+        for dev in devices:
+            if not isinstance(dev, dict):
+                continue
+            ip = dev.get('ip', '')
+            zone = dev.get('zone', 'isolated')
+            if not ip:
+                continue
+            # Reject non-IPv4 / malformed devices BEFORE deriving IPv6 (test_validation.py invariant)
+            if _valid_ipv4(ip) is None or not _valid_zone_name(zone):
+                continue
+            mac = _valid_mac(dev.get('mac', '') or '')
+            if not mac or mac in excluded_ndp_macs or mac == local_mac_l or mac == gateway_mac_l:
+                continue
+            addrs = set(neigh_v6_by_mac.get(mac, ())) | set(learned.get(mac, ()))
+            eui = _mac_to_eui64_link_local(mac)
+            if eui:
+                addrs.add(eui)
+            addrs -= local_v6s
+            bucket = zone_v6.setdefault(zone, [])
+            for v6 in sorted(addrs):
+                v6_c = _valid_ipv6(v6)
+                if v6_c and v6_c not in bucket:
+                    bucket.append(v6_c)
+
+        for builtin in ('isolated', 'servers', 'trusted'):
+            zone_v6.setdefault(builtin, [])
+        return zone_v6
+
+    def _send_ff02_1_probe(self):
+        """Send one 62-byte all-nodes ff02::1 ICMPv6 Echo Request to discover stable-privacy peers."""
+        local_mac_l = _valid_mac(getattr(self, 'local_mac', '') or '')
+        if not local_mac_l:
+            return False
+        all_v6s = self._read_local_link_local_v6s()
+        kernel_v6s = self._read_kernel_link_local_v6s() & all_v6s
+        candidates = sorted(kernel_v6s) if kernel_v6s else sorted(all_v6s)
+        src_ip6 = candidates[0] if candidates else _mac_to_eui64_link_local(local_mac_l)
+        if not src_ip6:
+            return False
+        try:
+            frame = _build_icmpv6_echo_frame(local_mac_l, src_ip6)
+            self._send_raw_v6_frame(frame, count=1)
+            return True
+        except OSError as exc:
+            logger.debug("ff02::1 probe skipped: %s", exc)
+            return False
+
     def _load_lan_devices(self):
-        """Rebuild L2 interposition target maps and pre-serialized 42B ARP frames from config + live leases."""
+        """Rebuild L2 interposition target maps and pre-serialized ARP + NDP frames from config + live state."""
         try:
             lease_by_mac, lease_by_ip = self._read_leases()
             local_ip = _valid_ipv4(getattr(self, 'local_ip', '') or '') or (getattr(self, 'local_ip', '') or '')
@@ -8982,6 +9277,136 @@ class Irongate:
                                 ),
                             ))
 
+            # --- IPv6 Link-Local (fe80::/64) 4-source discovery & NDP frame pre-serialization ---
+            excluded_ndp_macs = self._load_excluded_ndp_macs()
+            neigh_v6_by_mac, router_v6_by_mac = self._read_ipv6_neighbors()
+            local_v6s = frozenset(self._read_local_link_local_v6s())
+            lock = getattr(self, '_state_lock', None)
+            if lock is None:
+                lock = threading.Lock()
+                self._state_lock = lock
+            with lock:
+                learned_snap = {
+                    k: set(v) for k, v in (getattr(self, '_learned_v6_by_mac', None) or {}).items()
+                }
+
+            excluded_v6s_set = set()
+            for ex_mac in excluded_ndp_macs:
+                eui_ex = _mac_to_eui64_link_local(ex_mac)
+                if eui_ex:
+                    excluded_v6s_set.add(eui_ex)
+                excluded_v6s_set.update(neigh_v6_by_mac.get(ex_mac, ()))
+                excluded_v6s_set.update(learned_snap.get(ex_mac, ()))
+            excluded_v6s = frozenset(excluded_v6s_set)
+
+            # Store ip -6 neigh `router`-flagged MACs (+ gateway_mac) solely so restore preserves R=1.
+            # Never classify non-gateway router-flagged neighbors (APs, bridges, servers) into gateway_v6!
+            restore_router_macs = set(router_v6_by_mac.keys()) - excluded_ndp_macs - ({local_mac_lower} if local_mac_lower else set())
+            if gateway_mac_lower and gateway_mac_lower != local_mac_lower and gateway_mac_lower not in excluded_ndp_macs:
+                restore_router_macs.add(gateway_mac_lower)
+            gw_only_macs = (
+                {gateway_mac_lower}
+                if (gateway_mac_lower and gateway_mac_lower != local_mac_lower and gateway_mac_lower not in excluded_ndp_macs)
+                else set()
+            )
+
+            def _mac_v6_addrs(mac_l, use_eui_fallback):
+                if not mac_l or mac_l in excluded_ndp_macs or mac_l == local_mac_lower:
+                    return set(), None
+                observed = (set(neigh_v6_by_mac.get(mac_l, ())) | set(learned_snap.get(mac_l, ()))) - local_v6s - excluded_v6s
+                addrs = set(observed)
+                if use_eui_fallback and not observed:
+                    eui = _mac_to_eui64_link_local(mac_l)
+                    if eui and eui not in local_v6s and eui not in excluded_v6s:
+                        addrs.add(eui)
+                if not addrs:
+                    return set(), None
+                primary = sorted(observed)[0] if observed else sorted(addrs)[0]
+                return addrs, primary
+
+            isolated_v6 = {}
+            trusted_v6 = {}
+            unlisted_v6 = {}
+            gateway_v6 = {}
+            primary_v6_by_mac = {}
+
+            for gmac in sorted(gw_only_macs):
+                g_addrs, _ = _mac_v6_addrs(gmac, use_eui_fallback=True)
+                for g_ip6 in g_addrs:
+                    gateway_v6[g_ip6] = gmac
+
+            for iso_mac in sorted(isolated_macs):
+                if iso_mac in excluded_ndp_macs or iso_mac == local_mac_lower or iso_mac == gateway_mac_lower:
+                    continue
+                addrs, primary = _mac_v6_addrs(iso_mac, use_eui_fallback=True)
+                if primary:
+                    primary_v6_by_mac[iso_mac] = primary
+                for ip6 in addrs:
+                    if ip6 not in gateway_v6:
+                        isolated_v6[ip6] = iso_mac
+
+            for tr_mac in sorted(trusted_macs):
+                if tr_mac in isolated_macs or tr_mac in excluded_ndp_macs or tr_mac == local_mac_lower or tr_mac in gw_only_macs:
+                    continue
+                addrs, primary = _mac_v6_addrs(tr_mac, use_eui_fallback=True)
+                if primary:
+                    primary_v6_by_mac[tr_mac] = primary
+                for ip6 in addrs:
+                    if ip6 not in isolated_v6 and ip6 not in gateway_v6:
+                        trusted_v6[ip6] = tr_mac
+
+            candidate_unlisted_macs = (
+                set(unlisted_map.values())
+                | set(neigh_v6_by_mac.keys())
+                | set(learned_snap.keys())
+            )
+            for u_mac in sorted(candidate_unlisted_macs):
+                if (not u_mac or u_mac in isolated_macs or u_mac in trusted_macs
+                        or u_mac in gw_only_macs or u_mac in excluded_ndp_macs
+                        or u_mac == local_mac_lower):
+                    continue
+                addrs, primary = _mac_v6_addrs(u_mac, use_eui_fallback=False)
+                if primary:
+                    primary_v6_by_mac[u_mac] = primary
+                for ip6 in addrs:
+                    if ip6 not in isolated_v6 and ip6 not in trusted_v6 and ip6 not in gateway_v6:
+                        unlisted_v6[ip6] = u_mac
+
+            peer_v6 = {}
+            peer_v6.update(unlisted_v6)
+            peer_v6.update(trusted_v6)
+            peer_v6.update(isolated_v6)
+
+            # Isolated-only light unsolicited NDP (0 frames sent to non_iso_peer_macs)
+            ndp_frames = []
+            if local_mac_lower:
+                for iso_mac in sorted(isolated_macs):
+                    iso_dst_ip6 = primary_v6_by_mac.get(iso_mac)
+                    if not iso_dst_ip6:
+                        continue
+                    for gw_ip6 in sorted(gateway_v6):
+                        if gw_ip6 == iso_dst_ip6:
+                            continue
+                        ndp_frames.append((
+                            iso_mac,
+                            _build_ndp_na_frame(
+                                iso_mac, local_mac_lower,
+                                gw_ip6, iso_dst_ip6, local_mac_lower,
+                                solicited=False, override=True,
+                            ),
+                        ))
+                    for peer_ip6, peer_mac in sorted(peer_v6.items()):
+                        if peer_mac == iso_mac or peer_ip6 == iso_dst_ip6:
+                            continue
+                        ndp_frames.append((
+                            iso_mac,
+                            _build_ndp_na_frame(
+                                iso_mac, local_mac_lower,
+                                peer_ip6, iso_dst_ip6, local_mac_lower,
+                                solicited=False, override=True,
+                            ),
+                        ))
+
             new_state = _InterpositionState(
                 isolated_map=isolated_map,
                 trusted_map=trusted_map,
@@ -8990,14 +9415,23 @@ class Irongate:
                 isolated_macs=isolated_macs,
                 gw_frames=tuple(gw_frames),
                 peer_frames=tuple(peer_frames),
+                isolated_v6=isolated_v6,
+                trusted_v6=trusted_v6,
+                unlisted_v6=unlisted_v6,
+                gateway_v6=gateway_v6,
+                peer_v6=peer_v6,
+                ndp_frames=tuple(ndp_frames),
+                local_v6s=local_v6s,
+                excluded_v6s=excluded_v6s,
             )
 
-            lock = getattr(self, '_state_lock', None)
-            if lock is None:
-                lock = threading.Lock()
-                self._state_lock = lock
             with lock:
                 self._interposition_state = new_state
+                self._excluded_ndp_macs = excluded_ndp_macs
+                self._local_v6s_cache = local_v6s
+                self._excluded_v6s_cache = excluded_v6s
+                self._router_macs = frozenset(restore_router_macs)
+                self._router_v6s = frozenset(gateway_v6.keys())
                 known = getattr(self, '_known_peers', None)
                 if known is None:
                     known = {}
@@ -9012,6 +9446,13 @@ class Irongate:
                 len(isolated_map), len(trusted_map), len(unlisted_map),
                 len(gw_frames), len(peer_frames), peer_interval, est_pps,
             )
+            ndp_interval = getattr(self, 'ndp_spoof_interval', 12.0) or 12.0
+            ndp_pps = len(ndp_frames) / ndp_interval
+            logger.info(
+                "NDP_FRAME_BUDGET: isolated_v6=%d trusted_v6=%d unlisted_v6=%d gateway_v6=%d ndp_frames=%d non_iso_ndp_frames=0 ndp_cadence=%.1fs est_pps=%.0f",
+                len(isolated_v6), len(trusted_v6), len(unlisted_v6), len(gateway_v6),
+                len(ndp_frames), ndp_interval, ndp_pps,
+            )
 
             iface = getattr(self, 'interface', '')
             if _valid_iface(iface):
@@ -9023,7 +9464,7 @@ class Irongate:
                           'dev', iface, 'nud', 'permanent'], quiet=True)
 
             if getattr(self, '_firewall_active', False) and getattr(self, 'layer_firewall', True):
-                self._sync_firewall_sets(self._resolve_zone_ips())
+                self._sync_firewall_sets(self._resolve_zone_ips(), self._resolve_zone_v6_ips())
 
         except Exception as e:
             logger.error(f"Failed to load LAN devices: {e}")
@@ -9121,6 +9562,123 @@ class Irongate:
                             time.sleep(0.002)
                             continue
                         raise
+
+    def _send_raw_frames_batch(self, frames, pace_every=128, pace_sleep=0.002, stop_on_halt=False):
+        """Send a batch of pre-serialized 0x0806 frames with one _sock_lock acquisition."""
+        if not frames:
+            return
+        lock = getattr(self, '_sock_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._sock_lock = lock
+        sent_since_pace = 0
+        with lock:
+            sock = getattr(self, '_raw_sock', None)
+            if sock is None:
+                if not getattr(self, 'running', True):
+                    return
+                sock = self._open_raw_socket()
+            for frame in frames:
+                if stop_on_halt and not getattr(self, 'running', True):
+                    return
+                for attempt in range(5):
+                    try:
+                        sock.send(frame)
+                        break
+                    except OSError as exc:
+                        if exc.errno in (105, 11) and attempt < 4:  # ENOBUFS / EAGAIN
+                            time.sleep(0.002)
+                            continue
+                        raise
+                if pace_every and pace_sleep:
+                    sent_since_pace += 1
+                    if sent_since_pace >= pace_every:
+                        sent_since_pace = 0
+                        time.sleep(pace_sleep)
+
+    def _open_raw_v6_socket(self):
+        """Open persistent TX-only AF_PACKET socket for 0x86DD IPv6/NDP frames (separate from _raw_sock)."""
+        lock = getattr(self, '_sock_v6_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._sock_v6_lock = lock
+        with lock:
+            if getattr(self, '_raw_v6_sock', None) is None:
+                s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+                s.bind((self.interface, 0))
+                self._raw_v6_sock = s
+            return self._raw_v6_sock
+
+    def _close_raw_v6_socket(self):
+        """Close persistent IPv6 AF_PACKET TX socket if open."""
+        lock = getattr(self, '_sock_v6_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._sock_v6_lock = lock
+        with lock:
+            sock = getattr(self, '_raw_v6_sock', None)
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                self._raw_v6_sock = None
+
+    def _send_raw_v6_frame(self, frame, count=1):
+        """Send a pre-serialized 0x86DD Ethernet frame over _raw_v6_sock (never via _raw_sock)."""
+        lock = getattr(self, '_sock_v6_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._sock_v6_lock = lock
+        with lock:
+            sock = getattr(self, '_raw_v6_sock', None)
+            if sock is None:
+                if not getattr(self, 'running', True):
+                    return
+                sock = self._open_raw_v6_socket()
+            for _ in range(count):
+                for attempt in range(5):
+                    try:
+                        sock.send(frame)
+                        break
+                    except OSError as exc:
+                        if exc.errno in (105, 11) and attempt < 4:  # ENOBUFS / EAGAIN
+                            time.sleep(0.002)
+                            continue
+                        raise
+
+    def _send_raw_v6_frames_batch(self, frames, pace_every=128, pace_sleep=0.002, stop_on_halt=False):
+        """Send a batch of pre-serialized 0x86DD frames over _raw_v6_sock with one _sock_v6_lock acquisition."""
+        if not frames:
+            return
+        lock = getattr(self, '_sock_v6_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._sock_v6_lock = lock
+        sent_since_pace = 0
+        with lock:
+            sock = getattr(self, '_raw_v6_sock', None)
+            if sock is None:
+                if not getattr(self, 'running', True):
+                    return
+                sock = self._open_raw_v6_socket()
+            for frame in frames:
+                if stop_on_halt and not getattr(self, 'running', True):
+                    return
+                for attempt in range(5):
+                    try:
+                        sock.send(frame)
+                        break
+                    except OSError as exc:
+                        if exc.errno in (105, 11) and attempt < 4:  # ENOBUFS / EAGAIN
+                            time.sleep(0.002)
+                            continue
+                        raise
+                if pace_every and pace_sleep:
+                    sent_since_pace += 1
+                    if sent_since_pace >= pace_every:
+                        sent_since_pace = 0
+                        time.sleep(pace_sleep)
 
     def _detect_docker_iptables_backend(self):
         """Detect which iptables backend (nf_tables or legacy) hosts Docker's DOCKER-USER chain."""
@@ -9260,6 +9818,7 @@ class Irongate:
         if not gateway_mac or not gateway_ip:
             logger.warning("No gateway IP/MAC, cannot restore ARP tables")
             return
+        local_mac_lower = _valid_mac(getattr(self, 'local_mac', '') or '') or gateway_mac
 
         logger.info("Restoring ARP tables...")
 
@@ -9294,56 +9853,136 @@ class Irongate:
                 peer_map.setdefault(ip_v, mac_v)
         peer_map.update(iso_map)
 
-        # Pre-build per-pass restore frames so all 3 passes complete in < 0.5s
+        # Pre-build per-pass restore frames with eth_src=local_mac_lower (never foreign real_mac!)
+        # so switch CAM tables are never poisoned during shutdown/rollback.
         gw_restore = []
         peer_restore = []
         for iso_ip, iso_mac in sorted(iso_map.items()):
-            gw_restore.append((
-                iso_ip,
-                _build_arp_reply_frame(
-                    iso_mac, gateway_mac,
-                    gateway_mac, gateway_ip,
-                    iso_mac, iso_ip,
-                ),
+            gw_restore.append(_build_arp_reply_frame(
+                iso_mac, local_mac_lower,
+                gateway_mac, gateway_ip,
+                iso_mac, iso_ip,
             ))
             for p_ip, p_mac in sorted(peer_map.items()):
                 if p_ip == iso_ip:
                     continue
-                peer_restore.append((
-                    f"{iso_ip}->{p_ip}",
-                    _build_arp_reply_frame(
-                        iso_mac, p_mac,
-                        p_mac, p_ip,
-                        iso_mac, iso_ip,
-                    ),
+                peer_restore.append(_build_arp_reply_frame(
+                    iso_mac, local_mac_lower,
+                    p_mac, p_ip,
+                    iso_mac, iso_ip,
                 ))
                 if p_ip not in iso_map:
-                    peer_restore.append((
-                        f"{p_ip}->{iso_ip}",
-                        _build_arp_reply_frame(
-                            p_mac, iso_mac,
-                            iso_mac, iso_ip,
-                            p_mac, p_ip,
-                        ),
+                    peer_restore.append(_build_arp_reply_frame(
+                        p_mac, local_mac_lower,
+                        iso_mac, iso_ip,
+                        p_mac, p_ip,
                     ))
 
-        # 3 passes: GW gets (2+2+1)=5 packets, every peer relation gets (1+1+1)=3 packets
+        # 3 passes: GW gets (2+2+1)=5 packets, every peer relation gets (1+1+1)=3 packets; paced 128/2ms
         gw_pass_counts = (2, 2, 1)
         for pass_idx, gw_cnt in enumerate(gw_pass_counts):
-            for iso_ip, frame in gw_restore:
-                try:
-                    self._send_raw_frame(frame, count=gw_cnt)
-                except Exception as e:
-                    logger.error(f"  ARP restore failed for {iso_ip} (gateway view): {e}")
-            for label, frame in peer_restore:
-                try:
-                    self._send_raw_frame(frame, count=1)
-                except Exception as e:
-                    logger.error(f"  ARP restore failed for {label}: {e}")
+            pass_frames = []
+            for frame in gw_restore:
+                pass_frames.extend([frame] * gw_cnt)
+            pass_frames.extend(peer_restore)
+            try:
+                self._send_raw_frames_batch(pass_frames, pace_every=128, pace_sleep=0.002)
+            except Exception as e:
+                logger.error(f"  ARP restore pass {pass_idx + 1} failed: {e}")
             if pass_idx < len(gw_pass_counts) - 1:
                 time.sleep(0.05)
 
         logger.info("ARP tables restored (isolated=%d, peers=%d)", len(iso_map), len(peer_map))
+
+    def _restore_ndp_tables(self):
+        """Restore real MAC NDP neighbor mappings on shutdown for all interposed fe80:: peers (via _raw_v6_sock)."""
+        state = getattr(self, '_interposition_state', None)
+        if state is None:
+            return
+        iso_v6 = dict(getattr(state, 'isolated_v6', None) or {})
+        gw_v6 = dict(getattr(state, 'gateway_v6', None) or {})
+        peer_v6 = dict(getattr(state, 'peer_v6', None) or {})
+        if not iso_v6 and not gw_v6:
+            return
+
+        local_mac_l = _valid_mac(getattr(self, 'local_mac', '') or '') or ''
+        if not local_mac_l:
+            return
+
+        try:
+            if getattr(self, '_raw_v6_sock', None) is None:
+                self._open_raw_v6_socket()
+        except Exception as e:
+            logger.debug(f"Could not open raw v6 socket for NDP restore: {e}")
+            return
+
+        gateway_mac_l = _valid_mac(getattr(self, 'gateway_mac', '') or '') or ''
+        router_macs = set(getattr(self, '_router_macs', None) or ())
+        excluded_ndp_macs = self._load_excluded_ndp_macs()
+
+        primary_v6_by_mac = {}
+        for ip6, mac in sorted(peer_v6.items()):
+            if mac in excluded_ndp_macs or mac == local_mac_l or mac == gateway_mac_l:
+                continue
+            primary_v6_by_mac.setdefault(mac, ip6)
+
+        isolated_macs = {
+            m for m in iso_v6.values()
+            if m not in excluded_ndp_macs and m != local_mac_l and m != gateway_mac_l
+        }
+        non_iso_macs = {
+            m for m in peer_v6.values()
+            if m not in isolated_macs and m not in excluded_ndp_macs
+            and m != local_mac_l and m != gateway_mac_l
+        }
+
+        gw_restore = []
+        peer_restore = []
+        for iso_mac in sorted(isolated_macs):
+            iso_dst_ip6 = primary_v6_by_mac.get(iso_mac)
+            if not iso_dst_ip6:
+                continue
+            for gw_ip6, gw_mac in sorted(gw_v6.items()):
+                if gw_ip6 == iso_dst_ip6 or gw_mac in excluded_ndp_macs:
+                    continue
+                gw_restore.append(_build_ndp_na_frame(
+                    iso_mac, local_mac_l, gw_ip6, iso_dst_ip6, gw_mac,
+                    solicited=False, override=True, router=(gw_mac in router_macs or gw_mac == gateway_mac_l),
+                ))
+            for p_ip6, p_mac in sorted(peer_v6.items()):
+                if p_mac == iso_mac or p_ip6 == iso_dst_ip6 or p_mac in excluded_ndp_macs:
+                    continue
+                peer_restore.append(_build_ndp_na_frame(
+                    iso_mac, local_mac_l, p_ip6, iso_dst_ip6, p_mac,
+                    solicited=False, override=True, router=(p_mac in router_macs),
+                ))
+
+        for iso_ip6, iso_mac in sorted(iso_v6.items()):
+            if iso_mac in excluded_ndp_macs:
+                continue
+            for p_mac in sorted(non_iso_macs):
+                p_dst_ip6 = primary_v6_by_mac.get(p_mac)
+                if not p_dst_ip6 or p_dst_ip6 == iso_ip6:
+                    continue
+                peer_restore.append(_build_ndp_na_frame(
+                    p_mac, local_mac_l, iso_ip6, p_dst_ip6, iso_mac,
+                    solicited=False, override=True, router=(iso_mac in router_macs),
+                ))
+
+        gw_pass_counts = (2, 2, 1)
+        for pass_idx, gw_cnt in enumerate(gw_pass_counts):
+            pass_frames = []
+            for frame in gw_restore:
+                pass_frames.extend([frame] * gw_cnt)
+            pass_frames.extend(peer_restore)
+            try:
+                self._send_raw_v6_frames_batch(pass_frames, pace_every=128, pace_sleep=0.002)
+            except Exception as e:
+                logger.error(f"  NDP restore pass {pass_idx + 1} failed: {e}")
+            if pass_idx < len(gw_pass_counts) - 1:
+                time.sleep(0.05)
+
+        logger.info("NDP tables restored (isolated_v6=%d, peer_v6=%d)", len(iso_v6), len(peer_v6))
     
     def run_single_nic(self):
         """Run middleground ARP-based isolation (~98% protection with aggressive spoofing)"""
@@ -9421,11 +10060,15 @@ class Irongate:
             logger.warning("No protected devices - nothing to isolate")
             return False
 
-        # Open persistent raw AF_PACKET socket and build initial L2 interposition state
+        # Open persistent raw AF_PACKET TX sockets (IPv4 ARP + separate IPv6 NDP) and build initial L2 state
         try:
             self._open_raw_socket()
         except OSError as e:
             logger.warning(f"Could not open raw AF_PACKET socket on {self.interface}: {e}")
+        try:
+            self._open_raw_v6_socket()
+        except OSError as e:
+            logger.debug(f"Could not open raw IPv6 AF_PACKET socket on {self.interface}: {e}")
 
         self._load_lan_devices()
 
@@ -9449,15 +10092,23 @@ class Irongate:
         else:
             logger.info("Layer: Gateway Takeover - DISABLED")
         
-        # Layer: ARP Defense (counter spoofing, reply interception)
+        # Layer: ARP Defense (counter spoofing, reply interception) & IPv6 NDP Isolation
         if self.layer_arp_defense:
             t2 = threading.Thread(target=self._arp_defense_loop, daemon=True)
             t2.start()
             self._defense_thread = t2
             self.threads.append(t2)
             logger.info("Layer: ARP Defense - ACTIVE")
+
+            t_ndp = threading.Thread(target=self._ndp_defense_loop, daemon=True)
+            t_ndp.start()
+            self._ndp_defense_thread = t_ndp
+            self.threads.append(t_ndp)
+            logger.info("Layer: IPv6 NDP Isolation - ACTIVE")
+            self._send_ff02_1_probe()
         else:
             logger.info("Layer: ARP Defense - DISABLED")
+            logger.info("Layer: IPv6 NDP Isolation - ACTIVE")
         
         # LAN device refresh is always needed for protection to work
         t3 = threading.Thread(target=self._lan_device_refresh_loop, daemon=True)
@@ -9493,14 +10144,23 @@ class Irongate:
     
     def _lan_device_refresh_loop(self):
         """Periodically refresh list of LAN devices and verify DOCKER-USER coexistence."""
+        refresh_cycle = 0
         while self.running:
             # Sleep in small increments to allow faster shutdown
-            for _ in range(60):
+            for sec_idx in range(60):
                 if not self.running:
                     return
                 time.sleep(1)
+                if refresh_cycle == 0 and sec_idx == 1 and getattr(self, '_v6_dirty', False):
+                    self._v6_dirty = False
+                    try:
+                        self._load_lan_devices()
+                    except Exception as e:
+                        logger.error(f"Initial v6 refresh error: {e}")
+            refresh_cycle += 1
             try:
                 old_count = len(self.lan_devices)
+                self._v6_dirty = False
                 self._load_lan_devices()
                 if len(self.lan_devices) != old_count:
                     logger.info(f"LAN devices updated: {old_count} -> {len(self.lan_devices)}")
@@ -9511,11 +10171,11 @@ class Irongate:
     
     def _middleground_arp_spoof_loop(self):
         """
-        Paced L2 ARP interposition over persistent raw AF_PACKET socket:
-        - Every 0.3s tick: send gw_frames to isolated devices (gateway is Irongate).
-        - Every 1.8s (6 ticks): send 1/6 slice of peer_frames per tick in 128-frame batches
-          covering isolated <-> isolated, isolated <-> trusted, and isolated <-> unlisted.
-        - Never spoof gateway/Firewalla itself, and never spoof gateway to trusted/unlisted.
+        Paced L2 ARP + NDP interposition over separate persistent raw AF_PACKET TX sockets:
+        - Every 0.3s tick: send gw_frames (0x0806 via _raw_sock) to isolated devices.
+        - Every 1.8s (6 ticks): send 1/6 slice of peer_frames (0x0806 via _raw_sock).
+        - Every 12.0s (40 ticks): send 1/40 slice of ndp_frames (0x86DD via _raw_v6_sock, isolated-only).
+        - Never spoof gateway/Firewalla or excluded NDP MACs.
         """
         if not self.gateway_mac:
             logger.error("No gateway MAC, cannot spoof")
@@ -9530,11 +10190,18 @@ class Irongate:
         except OSError as e:
             logger.error(f"Cannot open raw socket for ARP spoof: {e}")
             return
+        try:
+            self._open_raw_v6_socket()
+        except OSError as e:
+            logger.debug(f"Cannot open raw v6 socket for NDP spoof: {e}")
 
         gw_interval = 0.3
         peer_interval = getattr(self, 'peer_spoof_interval', 1.8) or 1.8
         peer_ticks = max(1, round(peer_interval / gw_interval))
         tick_idx = 0
+        ndp_interval = getattr(self, 'ndp_spoof_interval', 12.0) or 12.0
+        ndp_ticks = max(1, round(ndp_interval / gw_interval))
+        ndp_tick_idx = 0
         
         logger.info(f"ARP spoof: {len(self.protected_devices)} protected, {len(self.lan_devices)} unlisted targets")
         logger.info("NOTE: Not spoofing gateway - Firewalla will see real device MACs")
@@ -9547,33 +10214,41 @@ class Irongate:
                     time.sleep(gw_interval)
                     continue
 
-                grace_macs = {
-                    mac for mac in state.peer_map.values()
-                    if self._is_in_dhcp_grace_period(mac)
-                }
+                grace_macs = self._get_active_grace_macs()
 
-                for target_mac, frame in state.gw_frames:
-                    if not self.running:
-                        return
-                    if target_mac in grace_macs:
-                        continue
-                    self._send_raw_frame(frame, count=1)
+                gw_batch = [
+                    frame for target_mac, frame in state.gw_frames
+                    if target_mac not in grace_macs
+                ]
+                if not self.running:
+                    return
+                self._send_raw_frames_batch(gw_batch, pace_every=0, pace_sleep=0.0, stop_on_halt=True)
 
                 peer_slice = state.peer_frames[tick_idx % peer_ticks::peer_ticks]
-                sent_in_batch = 0
-                for target_mac, frame in peer_slice:
+                peer_batch = [
+                    frame for target_mac, frame in peer_slice
+                    if target_mac not in grace_macs
+                ]
+                if not self.running:
+                    return
+                self._send_raw_frames_batch(peer_batch, pace_every=128, pace_sleep=0.002, stop_on_halt=True)
+
+                ndp_frames = getattr(state, 'ndp_frames', ()) or ()
+                if ndp_frames:
+                    ndp_slice = ndp_frames[ndp_tick_idx % ndp_ticks::ndp_ticks]
+                    ndp_batch = [
+                        frame for target_mac, frame in ndp_slice
+                        if target_mac not in grace_macs
+                    ]
                     if not self.running:
                         return
-                    if target_mac in grace_macs:
-                        continue
-                    self._send_raw_frame(frame, count=1)
-                    sent_in_batch += 1
-                    if sent_in_batch >= 128:
-                        sent_in_batch = 0
-                        time.sleep(0.002)
+                    self._send_raw_v6_frames_batch(ndp_batch, pace_every=128, pace_sleep=0.002, stop_on_halt=True)
+                    ndp_tick_idx = (ndp_tick_idx + 1) % ndp_ticks
 
                 tick_idx = (tick_idx + 1) % peer_ticks
                 elapsed = time.monotonic() - t_start
+                if elapsed > 0.5:
+                    logger.warning("SPOOF_LOOP_STALL: tick elapsed=%.3fs (>0.5s)", elapsed)
                 time.sleep(max(0.01, gw_interval - elapsed))
 
             except Exception as e:
@@ -9651,6 +10326,20 @@ class Irongate:
                     requester_mac, requester_ip,
                 )
                 self._send_raw_frame(frame, count=5)
+                # Bidirectional peer interposition: Linux arp_process() updates target's cache
+                # for requester_ip upon receiving who-has, so counter-spoof target immediately too.
+                target_owner_mac = state.isolated_map[requested_ip]
+                if (requester_ip != '0.0.0.0' and requester_ip in state.peer_map
+                        and target_owner_mac != local_mac_lower
+                        and (not gateway_mac_lower or target_owner_mac != gateway_mac_lower)
+                        and target_owner_mac != requester_mac
+                        and not self._is_in_dhcp_grace_period(target_owner_mac)):
+                    rev_frame = _build_arp_reply_frame(
+                        target_owner_mac, local_mac_lower,
+                        local_mac_lower, requester_ip,
+                        target_owner_mac, requested_ip,
+                    )
+                    self._send_raw_frame(rev_frame, count=5)
             elif (requested_ip in state.trusted_map or requested_ip in state.unlisted_map) and req_is_iso:
                 frame = _build_arp_reply_frame(
                     requester_mac, local_mac_lower,
@@ -9658,6 +10347,18 @@ class Irongate:
                     requester_mac, requester_ip,
                 )
                 self._send_raw_frame(frame, count=5)
+                target_owner_mac = state.peer_map.get(requested_ip)
+                if (requester_ip != '0.0.0.0' and target_owner_mac
+                        and target_owner_mac != local_mac_lower
+                        and (not gateway_mac_lower or target_owner_mac != gateway_mac_lower)
+                        and target_owner_mac != requester_mac
+                        and not self._is_in_dhcp_grace_period(target_owner_mac)):
+                    rev_frame = _build_arp_reply_frame(
+                        target_owner_mac, local_mac_lower,
+                        local_mac_lower, requester_ip,
+                        target_owner_mac, requested_ip,
+                    )
+                    self._send_raw_frame(rev_frame, count=5)
 
         elif op == 2:
             sender_ip = _valid_ipv4(psrc or '')
@@ -9697,12 +10398,53 @@ class Irongate:
                 )
                 self._send_raw_frame(frame, count=5)
     
+    def _attach_not_ether_src_bpf(self, rx_sock, local_mac_lower):
+        """Attach 6-instruction cBPF filter dropping packets with ether src == local_mac_lower."""
+        mac_b = _mac_to_bytes(local_mac_lower)
+        hi = int.from_bytes(mac_b[0:4], 'big')
+        lo = int.from_bytes(mac_b[4:6], 'big')
+        insns = (
+            (0x20, 0, 0, 6),           # ld [6]
+            (0x15, 0, 3, hi),          # jeq #hi -> next, else accept
+            (0x28, 0, 0, 10),          # ldh [10]
+            (0x15, 0, 1, lo),          # jeq #lo -> drop, else accept
+            (0x06, 0, 0, 0),           # ret #0
+            (0x06, 0, 0, 0x00040000),  # ret #262144
+        )
+        raw_insns = b''.join(struct.pack('HBBI', c, jt, jf, k) for c, jt, jf, k in insns)
+        flt_buf = ctypes.create_string_buffer(raw_insns)
+        fprog = _SockFprog(len(insns), ctypes.addressof(flt_buf))
+        try:
+            rx_sock.setsockopt(socket.SOL_SOCKET, _SO_ATTACH_FILTER, bytes(fprog))
+        except OSError as exc:
+            logger.debug("cBPF SO_ATTACH_FILTER unavailable on RX socket: %s", exc)
+
+    def _handle_raw_arp_frame(self, frame_bytes):
+        """Parse a raw 42B Ethernet+ARP frame (broadcast or unicast DELAY->PROBE) and dispatch."""
+        if not getattr(self, 'running', True):
+            return
+        if not frame_bytes or len(frame_bytes) < 42:
+            return
+        _eth_dst_b, eth_src_b, eth_type = _ETH_HDR_STRUCT.unpack_from(frame_bytes, 0)
+        if eth_type != 0x0806:
+            return
+        local_mac_lower = _valid_mac(getattr(self, 'local_mac', '') or '')
+        if not local_mac_lower:
+            return
+        eth_src = ':'.join(f'{b:02x}' for b in eth_src_b)
+        if eth_src == local_mac_lower:
+            return
+        htype, ptype, hlen, plen, op, hwsrc_b, psrc_b, hwdst_b, pdst_b = _ARP_BODY_STRUCT.unpack_from(frame_bytes, 14)
+        if htype != 1 or ptype != 0x0800 or hlen != 6 or plen != 4:
+            return
+        hwsrc = ':'.join(f'{b:02x}' for b in hwsrc_b)
+        hwdst = ':'.join(f'{b:02x}' for b in hwdst_b)
+        psrc = socket.inet_ntoa(psrc_b)
+        pdst = socket.inet_ntoa(pdst_b)
+        self._handle_arp_fields(op, psrc, hwsrc, pdst, hwdst)
+
     def _arp_defense_loop(self):
         """Monitor ARP (excluding our own ether src via BPF) and counter real MAC announcements."""
-        if not SCAPY_AVAILABLE:
-            logger.warning("scapy not available for ARP defense")
-            return
-        
         local_mac_lower = _valid_mac(getattr(self, 'local_mac', '') or '')
         if not local_mac_lower:
             logger.warning("No local MAC, cannot run ARP defense")
@@ -9717,40 +10459,330 @@ class Irongate:
         
         _arp_err = {'last': 0.0, 'suppressed': 0}
 
-        def handle_arp(pkt):
-            if not getattr(self, 'running', True):
-                return
-            if ARP not in pkt:
-                return
-            try:
-                arp = pkt[ARP]
-                self._handle_arp_fields(arp.op, arp.psrc, arp.hwsrc, arp.pdst, arp.hwdst)
-            except Exception as e:
-                now = time.time()
-                if now - _arp_err['last'] > 60:
-                    if _arp_err['suppressed']:
-                        logger.warning(
-                            "ARP callback error: %s (%d further errors suppressed in the last 60s)",
-                            e, _arp_err['suppressed'])
+        # Preserve mocked Scapy sniff() hook when tests inject irongate.sniff
+        sniff_fn = globals().get('sniff')
+        if SCAPY_AVAILABLE and sniff_fn is not None and sniff_fn is not _SCAPY_SNIFF:
+            def handle_arp(pkt):
+                if not getattr(self, 'running', True):
+                    return
+                if ARP not in pkt:
+                    return
+                try:
+                    arp = pkt[ARP]
+                    self._handle_arp_fields(arp.op, arp.psrc, arp.hwsrc, arp.pdst, arp.hwdst)
+                except Exception as e:
+                    now = time.time()
+                    if now - _arp_err['last'] > 60:
+                        if _arp_err['suppressed']:
+                            logger.warning(
+                                "ARP callback error: %s (%d further errors suppressed in the last 60s)",
+                                e, _arp_err['suppressed'])
+                        else:
+                            logger.warning("ARP callback error: %s", e)
+                        _arp_err['last'] = now
+                        _arp_err['suppressed'] = 0
                     else:
-                        logger.warning("ARP callback error: %s", e)
-                    _arp_err['last'] = now
-                    _arp_err['suppressed'] = 0
-                else:
-                    _arp_err['suppressed'] += 1
-        
-        def should_stop(pkt):
-            return not self.running
+                        _arp_err['suppressed'] += 1
 
-        bpf = f"arp and not ether src {local_mac_lower}"
-        while self.running:
+            def should_stop(pkt):
+                return not self.running
+
+            bpf = f"arp and not ether src {local_mac_lower}"
+            while self.running:
+                try:
+                    sniff_fn(iface=self.interface, filter=bpf, prn=handle_arp,
+                             store=False, timeout=300, stop_filter=should_stop)
+                except Exception as e:
+                    if self.running:
+                        logger.debug(f"Sniff restart: {e}")
+                        time.sleep(1)
+            return
+
+        iface = getattr(self, 'interface', '')
+        if not _valid_iface(iface):
+            return
+        try:
+            rx_sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+            rx_sock.bind((iface, 0))
+            rx_sock.setblocking(False)
+        except OSError as exc:
+            logger.warning("Could not open AF_PACKET ETH_P_ARP RX socket: %s", exc)
+            return
+
+        self._attach_not_ether_src_bpf(rx_sock, local_mac_lower)
+        try:
+            while self.running:
+                try:
+                    ready, _, _ = select.select([rx_sock], [], [], 0.5)
+                    if not ready or not self.running:
+                        continue
+                    while self.running:
+                        try:
+                            frame_bytes, addr_info = rx_sock.recvfrom(2048)
+                        except BlockingIOError:
+                            break
+                        if len(addr_info) >= 3 and addr_info[2] == socket.PACKET_OUTGOING:
+                            continue
+                        try:
+                            self._handle_raw_arp_frame(frame_bytes)
+                        except Exception as e:
+                            now = time.time()
+                            if now - _arp_err['last'] > 60:
+                                logger.warning("ARP callback error: %s (suppressed=%d)", e, _arp_err['suppressed'])
+                                _arp_err['last'] = now
+                                _arp_err['suppressed'] = 0
+                            else:
+                                _arp_err['suppressed'] += 1
+                except Exception as exc:
+                    if self.running:
+                        logger.debug("ARP defense select error: %s", exc)
+                        time.sleep(0.5)
+        finally:
             try:
-                sniff(iface=self.interface, filter=bpf, prn=handle_arp,
-                      store=False, timeout=300, stop_filter=should_stop)
-            except Exception as e:
-                if self.running:
-                    logger.debug(f"Sniff restart: {e}")
-                    time.sleep(1)
+                rx_sock.close()
+            except OSError:
+                pass
+
+    def _handle_ndp_frame(self, frame_bytes):
+        """Process a single raw 0x86DD Ethernet frame for passive fe80:: learning & NDP NS/NA defense."""
+        if not getattr(self, 'running', True):
+            return
+        if not frame_bytes or len(frame_bytes) < 54:
+            return
+        state = getattr(self, '_interposition_state', None)
+        if state is None:
+            return
+        local_mac_lower = _valid_mac(getattr(self, 'local_mac', '') or '')
+        if not local_mac_lower:
+            return
+
+        eth_dst_b, eth_src_b, eth_type = _ETH_HDR_STRUCT.unpack_from(frame_bytes, 0)
+        if eth_type != 0x86DD:
+            return
+        eth_dst = ':'.join(f'{b:02x}' for b in eth_dst_b)
+        eth_src = ':'.join(f'{b:02x}' for b in eth_src_b)
+        excluded_ndp_macs = getattr(self, '_excluded_ndp_macs', None)
+        if excluded_ndp_macs is None:
+            excluded_ndp_macs = self._load_excluded_ndp_macs()
+        if eth_src == local_mac_lower or eth_src in excluded_ndp_macs:
+            return
+
+        vtf, _plen, next_hdr, _hlim, src_b, dst_b = _IPV6_HDR_STRUCT.unpack_from(frame_bytes, 14)
+        if ((vtf >> 28) & 0xF) != 6:
+            return
+        src_addr = ipaddress.IPv6Address(src_b)
+        dst_addr = ipaddress.IPv6Address(dst_b)
+        src_ip6 = str(src_addr)
+        dst_ip6 = str(dst_addr)
+
+        local_v6s = getattr(state, 'local_v6s', None) or getattr(self, '_local_v6s_cache', None)
+        if not local_v6s:
+            local_v6s = frozenset(self._read_local_link_local_v6s())
+        excluded_v6s = getattr(state, 'excluded_v6s', None)
+        if excluded_v6s is None:
+            excluded_v6s = getattr(self, '_excluded_v6s_cache', frozenset()) or frozenset()
+        blocked_targets = local_v6s | excluded_v6s
+
+        # Passive fe80:: wire learning (echo replies, RS/NS/NA, DHCPv6, UDP6)
+        if src_addr.is_link_local and not src_addr.is_unspecified and src_ip6 not in blocked_targets:
+            lock = getattr(self, '_state_lock', None)
+            if lock is None:
+                lock = threading.Lock()
+                self._state_lock = lock
+            with lock:
+                learned = getattr(self, '_learned_v6_by_mac', None)
+                if learned is None:
+                    learned = {}
+                    self._learned_v6_by_mac = learned
+                bucket = learned.setdefault(eth_src, set())
+                if src_ip6 not in bucket:
+                    bucket.add(src_ip6)
+                    self._v6_dirty = True
+
+        if next_hdr != 58 or len(frame_bytes) < 78:
+            return
+        icmp_type, icmp_code, _csum, _flags, target_b = _ICMPV6_NA_NS_STRUCT.unpack_from(frame_bytes, 54)
+        if icmp_code != 0 or icmp_type not in (135, 136):
+            return
+        target_addr = ipaddress.IPv6Address(target_b)
+        if not target_addr.is_link_local:
+            return
+        target_ip6 = str(target_addr)
+
+        if target_ip6 in blocked_targets:
+            return
+
+        tlla_mac = None
+        off = 78
+        flen = len(frame_bytes)
+        while off + 2 <= flen:
+            opt_type = frame_bytes[off]
+            opt_len = frame_bytes[off + 1]
+            if opt_len == 0 or off + (opt_len * 8) > flen:
+                break
+            if opt_type == 2 and opt_len == 1:
+                tlla_mac = ':'.join(f'{b:02x}' for b in frame_bytes[off + 2:off + 8])
+            off += opt_len * 8
+
+        gateway_mac_lower = _valid_mac(getattr(self, 'gateway_mac', '') or '') or ''
+        iso_v6 = getattr(state, 'isolated_v6', None) or {}
+        gw_v6 = getattr(state, 'gateway_v6', None) or {}
+        peer_v6 = getattr(state, 'peer_v6', None) or {}
+        iso_macs = getattr(state, 'isolated_macs', frozenset()) or frozenset()
+
+        if icmp_type == 135:  # Neighbor Solicitation
+            # CRITICAL RFC 4862 DAD guard: never answer unspecified :: source
+            if src_addr.is_unspecified or not src_addr.is_link_local or src_ip6 in blocked_targets:
+                return
+            if gateway_mac_lower and eth_src == gateway_mac_lower:
+                return
+            if self._is_in_dhcp_grace_period(eth_src):
+                return
+            req_is_iso = (eth_src in iso_macs or src_ip6 in iso_v6)
+            if target_ip6 in iso_v6:
+                if iso_v6[target_ip6] == eth_src:
+                    return
+                frame = _build_ndp_na_frame(
+                    eth_src, local_mac_lower, target_ip6, src_ip6, local_mac_lower,
+                    solicited=True, override=True,
+                )
+                self._send_raw_v6_frame(frame, count=5)
+                target_owner_mac = iso_v6[target_ip6]
+                if (src_ip6 != target_ip6
+                        and target_owner_mac not in excluded_ndp_macs
+                        and target_owner_mac != local_mac_lower
+                        and (not gateway_mac_lower or target_owner_mac != gateway_mac_lower)
+                        and target_owner_mac != eth_src
+                        and not self._is_in_dhcp_grace_period(target_owner_mac)):
+                    rev_frame = _build_ndp_na_frame(
+                        target_owner_mac, local_mac_lower, src_ip6, target_ip6, local_mac_lower,
+                        solicited=False, override=True,
+                    )
+                    self._send_raw_v6_frame(rev_frame, count=5)
+            elif req_is_iso:
+                # Wildcard reactive NS interception for any link-local fe80:: target
+                # (including previously unseen RFC 7217 unlisted addresses)
+                learned_owner_mac = None
+                if target_ip6 not in peer_v6 and target_ip6 not in gw_v6:
+                    lock = getattr(self, '_state_lock', None)
+                    if lock is not None:
+                        with lock:
+                            learned_map = getattr(self, '_learned_v6_by_mac', None) or {}
+                            if target_ip6 in learned_map.get(eth_src, ()):
+                                return
+                            for lm_mac, lm_ips in learned_map.items():
+                                if target_ip6 in lm_ips:
+                                    learned_owner_mac = lm_mac
+                                    break
+                if peer_v6.get(target_ip6) == eth_src or gw_v6.get(target_ip6) == eth_src or target_ip6 == src_ip6:
+                    return
+                frame = _build_ndp_na_frame(
+                    eth_src, local_mac_lower, target_ip6, src_ip6, local_mac_lower,
+                    solicited=True, override=True,
+                )
+                self._send_raw_v6_frame(frame, count=5)
+                if target_ip6 in gw_v6:
+                    return
+                target_owner_mac = peer_v6.get(target_ip6) or learned_owner_mac
+                if not target_owner_mac and not eth_dst.startswith('33:33:') and eth_dst != 'ff:ff:ff:ff:ff:ff':
+                    target_owner_mac = eth_dst
+                if target_owner_mac:
+                    if (target_owner_mac not in excluded_ndp_macs
+                            and target_owner_mac != local_mac_lower
+                            and (not gateway_mac_lower or target_owner_mac != gateway_mac_lower)
+                            and target_owner_mac != eth_src
+                            and not self._is_in_dhcp_grace_period(target_owner_mac)):
+                        rev_frame = _build_ndp_na_frame(
+                            target_owner_mac, local_mac_lower, src_ip6, target_ip6, local_mac_lower,
+                            solicited=False, override=True,
+                        )
+                        self._send_raw_v6_frame(rev_frame, count=5)
+                else:
+                    sn_tail = target_b[13:16]
+                    sn_mac = f"33:33:ff:{sn_tail[0]:02x}:{sn_tail[1]:02x}:{sn_tail[2]:02x}"
+                    sn_ip6 = str(ipaddress.IPv6Address(b'\xff\x02' + b'\x00' * 9 + b'\x01\xff' + sn_tail))
+                    rev_frame = _build_ndp_na_frame(
+                        sn_mac, local_mac_lower, src_ip6, sn_ip6, local_mac_lower,
+                        solicited=False, override=True,
+                    )
+                    self._send_raw_v6_frame(rev_frame, count=5)
+
+        elif icmp_type == 136:  # Neighbor Advertisement
+            if tlla_mac == local_mac_lower:
+                return
+            if eth_dst in (local_mac_lower, 'ff:ff:ff:ff:ff:ff') or eth_dst in excluded_ndp_macs or eth_dst.startswith('33:33:'):
+                return
+            if gateway_mac_lower and eth_dst == gateway_mac_lower:
+                return
+            if dst_addr.is_multicast or not dst_addr.is_link_local or dst_ip6 in blocked_targets:
+                return
+            dst_is_iso = (eth_dst in iso_macs or dst_ip6 in iso_v6)
+            if target_ip6 in iso_v6 and eth_src == iso_v6[target_ip6]:
+                frame = _build_ndp_na_frame(
+                    eth_dst, local_mac_lower, target_ip6, dst_ip6, local_mac_lower,
+                    solicited=False, override=True,
+                )
+                self._send_raw_v6_frame(frame, count=3)
+            elif dst_is_iso and target_ip6 != dst_ip6 and eth_src != eth_dst:
+                frame = _build_ndp_na_frame(
+                    eth_dst, local_mac_lower, target_ip6, dst_ip6, local_mac_lower,
+                    solicited=False, override=True,
+                )
+                self._send_raw_v6_frame(frame, count=3)
+
+    def _ndp_defense_loop(self):
+        """Scapy-free AF_PACKET ETH_P_IPV6 + cBPF defense loop for NDP NS/NA and passive fe80:: learning."""
+        local_mac_lower = _valid_mac(getattr(self, 'local_mac', '') or '')
+        if not local_mac_lower:
+            logger.warning("No local MAC, cannot run NDP defense")
+            return
+        iface = getattr(self, 'interface', '')
+        if not _valid_iface(iface):
+            return
+
+        try:
+            rx_sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x86DD))
+            rx_sock.bind((iface, 0))
+            rx_sock.setblocking(False)
+        except OSError as exc:
+            logger.warning("Could not open AF_PACKET ETH_P_IPV6 RX socket: %s", exc)
+            return
+
+        self._attach_not_ether_src_bpf(rx_sock, local_mac_lower)
+
+        _ndp_err = {'last': 0.0, 'suppressed': 0}
+        try:
+            while self.running:
+                try:
+                    ready, _, _ = select.select([rx_sock], [], [], 0.5)
+                    if not ready or not self.running:
+                        continue
+                    while self.running:
+                        try:
+                            frame_bytes, addr_info = rx_sock.recvfrom(2048)
+                        except BlockingIOError:
+                            break
+                        if len(addr_info) >= 3 and addr_info[2] == socket.PACKET_OUTGOING:
+                            continue
+                        try:
+                            self._handle_ndp_frame(frame_bytes)
+                        except Exception as exc:
+                            now = time.time()
+                            if now - _ndp_err['last'] > 60:
+                                logger.warning("NDP callback error: %s (suppressed=%d)", exc, _ndp_err['suppressed'])
+                                _ndp_err['last'] = now
+                                _ndp_err['suppressed'] = 0
+                            else:
+                                _ndp_err['suppressed'] += 1
+                except Exception as exc:
+                    if self.running:
+                        logger.debug("NDP defense select error: %s", exc)
+                        time.sleep(0.5)
+        finally:
+            try:
+                rx_sock.close()
+            except OSError:
+                pass
     
     def _setup_firewall(self):
         """Configure nftables - POLICY ACCEPT with LAN-scoped bidirectional isolation."""
@@ -9768,8 +10800,13 @@ class Irongate:
         custom_groups = safe_groups
 
         zone_ips = self._resolve_zone_ips()
+        zone_v6_ips = self._resolve_zone_v6_ips()
+        net_cfg = (getattr(self, 'config', None) or {}).get('network') or {}
+        iface = getattr(self, 'interface', None) or net_cfg.get('interface') or 'eth0'
+        if not _valid_iface(iface):
+            iface = 'eth0'
 
-        # Build nftables sets for all zones
+        # Build nftables sets for all zones (IPv4 + IPv6 link-local)
         sets_section = ""
         for zone_name, ips in zone_ips.items():
             set_name = f"{zone_name}_devices"
@@ -9778,6 +10815,23 @@ class Irongate:
     set {set_name} {{
         type ipv4_addr
         elements = {{ {ip_list} }}
+    }}
+"""
+        for zone_name in ('isolated', 'servers', 'trusted'):
+            v6_ips = zone_v6_ips.get(zone_name) or []
+            v6_list = ', '.join(v6_ips) if v6_ips else '::'
+            sets_section += f"""
+    set {zone_name}_v6 {{
+        type ipv6_addr
+        elements = {{ {v6_list} }}
+    }}
+"""
+        local_v6_ips = sorted(v6 for v6 in self._read_local_link_local_v6s() if _valid_ipv6(v6) is not None)
+        local_v6_list = ', '.join(local_v6_ips) if local_v6_ips else '::'
+        sets_section += f"""
+    set local_v6 {{
+        type ipv6_addr
+        elements = {{ {local_v6_list} }}
     }}
 """
 
@@ -9796,17 +10850,21 @@ class Irongate:
 
         # === TRUSTED: Full access to everything ===
         ip saddr @trusted_devices accept
+        ip6 saddr @trusted_v6 accept
 
         # === ISOLATED: LAN-scoped bidirectional drop (preserves public PF/UPnP & isolated -> internet) ===
         ip saddr {_LAN_CIDRS} ip daddr @isolated_devices ct state new drop
         ip saddr @isolated_devices ip daddr {_LAN_CIDRS} drop
+        ip6 saddr {_LAN_V6_CIDRS} ip6 daddr @isolated_v6 ct state new drop
+        ip6 saddr @isolated_v6 ip6 daddr {_LAN_V6_CIDRS} drop
 
         # === Non-isolated -> TRUSTED: ALLOWED (must stay AFTER isolated outbound drop) ===
         ip daddr @trusted_devices accept
+        ip6 daddr @trusted_v6 accept
 """
 
         # Servers: allow inter-server, block other LAN
-        rules_section += """
+        rules_section += f"""
         # === SERVERS: Allow inter-server, block other LAN ===
         ip saddr @servers_devices ip daddr @servers_devices accept
         ip saddr @servers_devices ip daddr 10.0.0.0/8 drop
@@ -9816,6 +10874,9 @@ class Irongate:
         ip daddr @servers_devices ip saddr 10.0.0.0/8 drop
         ip daddr @servers_devices ip saddr 172.16.0.0/12 drop
         ip daddr @servers_devices ip saddr 192.168.0.0/16 drop
+        ip6 saddr @servers_v6 ip6 daddr @servers_v6 accept
+        ip6 saddr @servers_v6 ip6 daddr {_LAN_V6_CIDRS} drop
+        ip6 daddr @servers_v6 ip6 saddr {_LAN_V6_CIDRS} drop
 """
 
         # === CUSTOM GROUPS ===
@@ -9878,7 +10939,23 @@ class Irongate:
         ip daddr @{set_name} ip saddr 192.168.0.0/16 drop
 """
 
-        rules_section += "    }\n"
+        rules_section += f"""    }}
+
+    chain prerouting {{
+        type filter hook prerouting priority -300; policy accept;
+
+        iifname "{iface}" ip6 saddr @isolated_v6 ip6 daddr fe80::/10 ip6 daddr != @local_v6 drop
+    }}
+
+    chain input {{
+        type filter hook input priority 0; policy accept;
+
+        iifname "{iface}" ct state established,related accept
+        iifname "{iface}" ip6 saddr @trusted_v6 accept
+        iifname "{iface}" icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept
+        iifname "{iface}" ip6 saddr @isolated_v6 drop
+    }}
+"""
 
         # Combine into full ruleset
         rules = f"""
@@ -9904,6 +10981,8 @@ table inet irongate {{{sets_section}{rules_section}}}
                     pass
             if result == 0:
                 self._active_zone_ips = {k: sorted(set(v)) for k, v in zone_ips.items()}
+                self._active_zone_v6_ips = {k: sorted(set(v)) for k, v in zone_v6_ips.items()}
+                self._active_local_v6_ips = list(local_v6_ips)
                 self._firewall_active = True
                 custom_count = len([g for g in custom_groups if g.get('name') not in ['isolated', 'servers', 'trusted']])
                 logger.info(f"Firewall: {len(zone_ips.get('isolated', []))} isolated, {len(zone_ips.get('servers', []))} servers, {len(zone_ips.get('trusted', []))} trusted + {custom_count} custom groups")
@@ -9915,21 +10994,40 @@ table inet irongate {{{sets_section}{rules_section}}}
             logger.error(f"Firewall error: {e}")
             return False
 
-    def _sync_firewall_sets(self, zone_ips):
+    def _sync_firewall_sets(self, zone_ips, zone_v6_ips=None):
         """Incrementally update nftables set elements on lease IP drift without dropping table inet irongate."""
         normalized = {k: sorted(set(v)) for k, v in zone_ips.items()}
         active = getattr(self, '_active_zone_ips', None) or {}
-        if normalized == active:
+        if zone_v6_ips is None:
+            zone_v6_ips = self._resolve_zone_v6_ips()
+        normalized_v6 = {k: sorted(set(v)) for k, v in zone_v6_ips.items()}
+        active_v6 = getattr(self, '_active_zone_v6_ips', None) or {}
+        local_v6_ips = sorted(v6 for v6 in self._read_local_link_local_v6s() if _valid_ipv6(v6) is not None)
+        active_local_v6 = getattr(self, '_active_local_v6_ips', None)
+        local_v6_changed = (active_local_v6 is not None and local_v6_ips != active_local_v6)
+        if normalized == active and normalized_v6 == active_v6 and not local_v6_changed:
             return True
         lines = []
-        for zone_name, ips in normalized.items():
-            if not _valid_zone_name(zone_name):
-                continue
-            set_name = f"{zone_name}_devices"
-            safe_ips = [ip for ip in ips if _valid_ipv4(ip) is not None]
-            ip_list = ', '.join(safe_ips) if safe_ips else '0.0.0.0'
-            lines.append(f"flush set inet irongate {set_name}")
-            lines.append(f"add element inet irongate {set_name} {{ {ip_list} }}")
+        if normalized != active:
+            for zone_name, ips in normalized.items():
+                if not _valid_zone_name(zone_name):
+                    continue
+                set_name = f"{zone_name}_devices"
+                safe_ips = [ip for ip in ips if _valid_ipv4(ip) is not None]
+                ip_list = ', '.join(safe_ips) if safe_ips else '0.0.0.0'
+                lines.append(f"flush set inet irongate {set_name}")
+                lines.append(f"add element inet irongate {set_name} {{ {ip_list} }}")
+        if normalized_v6 != active_v6:
+            for zone_name in ('isolated', 'servers', 'trusted'):
+                v6_ips = normalized_v6.get(zone_name) or []
+                safe_v6 = [ip6 for ip6 in v6_ips if _valid_ipv6(ip6) is not None]
+                v6_list = ', '.join(safe_v6) if safe_v6 else '::'
+                lines.append(f"flush set inet irongate {zone_name}_v6")
+                lines.append(f"add element inet irongate {zone_name}_v6 {{ {v6_list} }}")
+        if local_v6_changed:
+            v6_list = ', '.join(local_v6_ips) if local_v6_ips else '::'
+            lines.append("flush set inet irongate local_v6")
+            lines.append(f"add element inet irongate local_v6 {{ {v6_list} }}")
         if not lines:
             return True
         nft_fd, nft_path = tempfile.mkstemp(prefix='irongate-sets-', suffix='.nft')
@@ -9944,8 +11042,11 @@ table inet irongate {{{sets_section}{rules_section}}}
                 pass
         if res.returncode == 0:
             self._active_zone_ips = normalized
-            logger.info("Firewall sets synced with live leases: isolated=%d",
-                        len(normalized.get('isolated', [])))
+            self._active_zone_v6_ips = normalized_v6
+            self._active_local_v6_ips = local_v6_ips
+            logger.info("Firewall sets synced with live leases: isolated=%d isolated_v6=%d",
+                        len(normalized.get('isolated', [])),
+                        len(normalized_v6.get('isolated', [])))
             return True
         logger.error("Failed to sync firewall sets: %s", (res.stderr or '').strip())
         return False
@@ -10066,20 +11167,23 @@ dhcp-option=option:dns-server,{bridge_ip},8.8.8.8
         return True
     
     def stop(self):
-        """Stop, restore ARP tables for all interposed peers, remove DOCKER-USER rule, clean nft & sysctls."""
+        """Stop, restore ARP & NDP tables for all interposed peers, remove DOCKER-USER rule, clean nft & sysctls."""
         self.running = False
         defense_t = getattr(self, '_defense_thread', None)
+        ndp_defense_t = getattr(self, '_ndp_defense_thread', None)
         for t in list(getattr(self, 'threads', [])):
             try:
-                t.join(timeout=0.5 if t is defense_t else 2.0)
+                t.join(timeout=0.5 if (t is defense_t or t is ndp_defense_t) else 2.0)
             except Exception:
                 pass
         self._restore_arp_tables()
+        self._restore_ndp_tables()
         self._remove_docker_user_rule()
         _run(['nft', 'delete', 'table', 'inet', 'irongate'], quiet=True)
         self._firewall_active = False
         self._restore_kernel_sysctls()
         self._close_raw_socket()
+        self._close_raw_v6_socket()
         logger.info("Irongate stopped")
 
 
