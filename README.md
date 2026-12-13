@@ -341,6 +341,7 @@ the web API — a hand edit is overwritten the next time configuration is applie
 zones through the dashboard, or via the API, not by editing YAML.
 
 The templates the installer expands are committed under [`templates/`](templates/) for review.
+Optional runtime and test environment overrides are documented in [`.env.example`](.env.example).
 
 ## Dashboard
 
@@ -384,6 +385,39 @@ docs/                 Architecture notes
 
 The installer and the extracted tree are two copies of the same code. `bash tools/check-sync.sh`
 fails if they drift, so the duplication is checkable rather than assumed.
+
+### Source code inspection guide
+
+`src/`, `web/`, `config/`, and `templates/` hold all **30 extracted files** deployed by
+`irongate-install.sh` (17 literal files and 13 templates), so reviewers can read, search, and diff
+the full codebase on GitHub without opening the single-file installer:
+
+| Repository path | Deployed path | Role |
+|---|---|---|
+| [`src/irongate.py`](src/irongate.py) | `/opt/irongate/irongate.py` | Core ARP/NDP defense, gateway takeover, and nftables enforcement engine |
+| [`src/blockchain.py`](src/blockchain.py) | `/opt/irongate/blockchain.py` | Optional Layer 8 read-only Midnight GraphQL indexer verifier |
+| [`src/smart_contract.py`](src/smart_contract.py) | `/opt/irongate/smart_contract.py` | Retained legacy Algorand contract reference (unused at runtime) |
+| [`src/irongate-blockchain`](src/irongate-blockchain) | `/opt/irongate/irongate-blockchain` | CLI utility for Layer 8 status and verification inspection |
+| [`src/dnsmasq-apply`](src/dnsmasq-apply) | `/opt/irongate/dnsmasq-apply` | Validated root helper that audits and applies dnsmasq config changes |
+| [`src/irongate-webwrite`](src/irongate-webwrite) | `/usr/local/sbin/irongate-webwrite` | Validated root helper for web-tier writes to `/etc/irongate` |
+| [`src/dhcp-notify.sh`](src/dhcp-notify.sh) | `/opt/irongate/dhcp-notify.sh` | dnsmasq `dhcp-script` lease event hook |
+| [`src/irongate-updater.sh`](src/irongate-updater.sh) | `/opt/irongate/irongate-updater.sh` | Pin-verified updater driven by systemd timer or dashboard trigger |
+| [`src/regen-access.sh`](src/regen-access.sh) | `/opt/irongate/regen-access.sh` | Regenerates nginx access allowlist from `access-control.json` |
+| [`web/index.php`](web/index.php) | `/var/www/irongate/index.php` | Web management dashboard UI |
+| [`web/api.php`](web/api.php) | `/var/www/irongate/api.php` | Dashboard JSON API, SQLite state manager, and config generator |
+| [`web/login.php`](web/login.php) / [`web/logout.php`](web/logout.php) / [`web/session_check.php`](web/session_check.php) | `/var/www/irongate/*.php` | Session authentication, login/logout, and CSRF gate helpers |
+| [`config/`](config/) | `/etc/sudoers.d/irongate-dnsmasq-apply`, `/etc/sudoers.d/irongate-webauth`, `/etc/systemd/system/nginx.service.d/irongate.conf` | Literal sudoers and systemd drop-in configs |
+| [`templates/`](templates/) | `/etc/dnsmasq.conf`, `/etc/dnsmasq.d/reservations.conf`, `/etc/nginx/sites-available/irongate`, `/etc/irongate/{config.yaml,access-control.json,auth.json}`, `/etc/sudoers.d/dnsmasq-web`, `/etc/logrotate.d/dnsmasq`, and systemd units | Shell-expanded installer templates (see [`templates/README.md`](templates/README.md)) |
+| [`.env.example`](.env.example) | Local/test reference only | Sanitized reference for optional runtime and test environment variables |
+
+Verify at any time that the 28 `cat >` heredocs tracked by `tools/heredoc_sync.py` match
+`irongate-install.sh` byte-for-byte (`tests/test_item_e_static.py` covers the staged
+`sudoers-dnsmasq-web` heredoc):
+
+```bash
+python3 tools/heredoc_sync.py --list
+bash tools/check-sync.sh
+```
 
 ## Contributing
 
